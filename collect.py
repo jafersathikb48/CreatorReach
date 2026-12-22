@@ -164,7 +164,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _utf8_console() -> None:
+    """Show show titles and the "·" separators instead of crashing on a non-UTF-8 console."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _utf8_console()
     args = build_parser().parse_args(argv)
     init_db()
     if args.command == "youtube":
