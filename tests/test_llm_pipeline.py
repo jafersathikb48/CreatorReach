@@ -13,6 +13,17 @@ class LlmTests(DbTestCase):
         self.assertIn("IncuBrix", text)
         self.assertIn("Acme Reviews", text)
 
+    def test_template_skips_filler_and_name_words(self):
+        description = "Umair Bajwa talks about the online commerce and the business world"
+        keywords = llm.extract_niche_keywords(description, limit=2, channel_name="Umair Bajwa")
+        self.assertEqual(keywords, ["online", "commerce"])
+
+    def test_podcast_wording(self):
+        pitch = llm.template_pitch("Growth Talks", "SaaS marketing interviews", source="podcast")
+        self.assertIn("shows in the", pitch)
+        self.assertIn("a show like yours", pitch)
+        self.assertNotIn("podcast and", pitch)
+
     def test_template_handles_empty_description(self):
         text = llm.template_pitch("", "")
         self.assertIn("your channel", text)
@@ -26,11 +37,12 @@ class LlmTests(DbTestCase):
 
     def test_failover_across_keys_and_models(self):
         import os
+
         from src import config
         os.environ["GROQ_API_KEYS"] = "bad,good"
         config.reload_settings()
 
-        def fake(api_key, model, name, desc):
+        def fake(api_key, model, name, desc, source="youtube"):
             if api_key == "bad":
                 raise RuntimeError("quota")
             return "Real pitch."
@@ -40,8 +52,29 @@ class LlmTests(DbTestCase):
         self.assertEqual((pitch, fallback), ("Real pitch.", False))
         self.assertEqual(m.call_count, len(llm.FALLBACK_MODELS) + 1)
 
+    def test_rejected_key_skips_its_remaining_models(self):
+        import os
+
+        from src import config
+        os.environ["GROQ_API_KEYS"] = "revoked,good"
+        config.reload_settings()
+
+        class AuthenticationError(Exception):
+            status_code = 401
+
+        def fake(api_key, model, name, desc, source="youtube"):
+            if api_key == "revoked":
+                raise AuthenticationError("invalid api key")
+            return "Real pitch."
+
+        with mock.patch.object(llm, "_call_groq", side_effect=fake) as m:
+            pitch, fallback = llm.generate_pitch("X", "d")
+        self.assertEqual((pitch, fallback), ("Real pitch.", False))
+        self.assertEqual(m.call_count, 2)  # one try with the bad key, then the good key
+
     def test_all_failures_fall_back_to_template(self):
         import os
+
         from src import config
         os.environ["GROQ_API_KEYS"] = "k"
         config.reload_settings()

@@ -7,7 +7,7 @@ from typing import Any, Callable
 import streamlit as st
 
 APP_NAME = "CreatorReach"
-APP_TAGLINE = "Find YouTube creators · score them · pitch them · track replies"
+APP_TAGLINE = "Find YouTube creators and podcasts · score them · pitch them · track replies"
 
 CUSTOM_CSS = """
 <style>

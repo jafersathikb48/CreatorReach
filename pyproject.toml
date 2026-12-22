@@ -1,0 +1,20 @@
+[tool.ruff]
+target-version = "py310"
+line-length = 140
+extend-exclude = [".venv", "venv"]
+
+[tool.ruff.lint]
+# pycodestyle, Pyflakes, import order, bugbear and the most useful simplifications
+select = ["E", "F", "W", "I", "B", "SIM", "BLE", "RUF100"]
+ignore = [
+    "SIM103",  # explicit early returns read better in the email filters
+    "SIM117",  # nested `with` blocks read better in the tests
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/ui.py" = ["E501"]  # embedded CSS
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+files = ["app.py", "collect.py", "src"]

@@ -15,6 +15,8 @@ TARGET_REGION_CODES = ("US", "GB", "CA", "AU", "IE", "NZ")
 HIGH_CPM_COUNTRIES = set(TARGET_REGION_CODES) | {"UK"}
 TOP_TIER_COUNTRIES = {"US", "GB", "UK"}
 
+LEAD_SOURCES = ("youtube", "podcast")
+
 # Absolute priority rule: comparable across searches and batches.
 PRIORITY_A_THRESHOLD = 125
 
@@ -50,7 +52,9 @@ CREATE TABLE IF NOT EXISTS leads (
     notes TEXT DEFAULT '',
     sent_at TEXT DEFAULT '',
     last_error TEXT DEFAULT '',
-    created_at TEXT DEFAULT ''
+    created_at TEXT DEFAULT '',
+    source TEXT DEFAULT 'youtube',
+    profile_url TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS search_state (
@@ -81,6 +85,8 @@ _LEAD_MIGRATIONS = (
     ("sent_at", "TEXT DEFAULT ''"),
     ("last_error", "TEXT DEFAULT ''"),
     ("created_at", "TEXT DEFAULT ''"),
+    ("source", "TEXT DEFAULT 'youtube'"),
+    ("profile_url", "TEXT DEFAULT ''"),
 )
 _STATE_MIGRATIONS = (
     ("page_number", "INTEGER DEFAULT 1"),
@@ -184,26 +190,63 @@ def calculate_lead_score(
     elif views > 0:
         score += 3
 
-    cc = (country or "").strip().upper()
-    hint = (region_hint or "").strip().upper()
-    if cc in TOP_TIER_COUNTRIES:
-        score += 25
-    elif cc in HIGH_CPM_COUNTRIES:
-        score += 15
-    elif cc:
-        score += 5
-    elif hint in TOP_TIER_COUNTRIES:
-        score += 12
-    elif hint in HIGH_CPM_COUNTRIES:
-        score += 8
-    elif hint:
-        score += 3
+    score += _country_points(country, region_hint)
 
     if int(has_monetization or 0) == 1:
         score += 50
     if has_email:
         score += 10
     return int(score)
+
+
+def calculate_podcast_score(
+    episode_count: int,
+    country: str = "",
+    has_monetization: int = 0,
+    region_hint: str = "",
+    has_email: bool = False,
+) -> int:
+    """
+    Score a podcast lead (max 150). Apple publishes no audience numbers, so the
+    episode count (a sign of an active, established show) takes the place of
+    subscribers and there is no reach signal. Country, commercial intent and a
+    direct email are scored exactly as for YouTube channels.
+    """
+    episodes = int(episode_count or 0)
+    if episodes >= 200:
+        score = 65
+    elif episodes >= 100:
+        score = 50
+    elif episodes >= 50:
+        score = 35
+    elif episodes >= 20:
+        score = 20
+    else:
+        score = 8
+    score += _country_points(country, region_hint)
+    if int(has_monetization or 0) == 1:
+        score += 50
+    if has_email:
+        score += 10
+    return int(score)
+
+
+def _country_points(country: str, region_hint: str) -> int:
+    cc = (country or "").strip().upper()
+    hint = (region_hint or "").strip().upper()
+    if cc in TOP_TIER_COUNTRIES:
+        return 25
+    if cc in HIGH_CPM_COUNTRIES:
+        return 15
+    if cc:
+        return 5
+    if hint in TOP_TIER_COUNTRIES:
+        return 12
+    if hint in HIGH_CPM_COUNTRIES:
+        return 8
+    if hint:
+        return 3
+    return 0
 
 
 def priority_for_score(score: int) -> str:
@@ -241,8 +284,9 @@ def insert_lead(lead: Dict[str, Any]) -> bool:
                 channel_id, channel_name, subscriber_count, avg_views, total_views,
                 email, linkedin, instagram, twitter,
                 country, region_hint, lead_score, priority, has_monetization,
-                description, pitch_draft, email_status, stage, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                description, pitch_draft, email_status, stage, created_at,
+                source, profile_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 lead["channel_id"],
@@ -264,6 +308,8 @@ def insert_lead(lead: Dict[str, Any]) -> bool:
                 lead.get("email_status") or "pending",
                 lead.get("stage") or "new",
                 utc_now_iso(),
+                lead.get("source") or "youtube",
+                (lead.get("profile_url") or "").strip(),
             ),
         )
         return cursor.rowcount > 0
@@ -321,7 +367,7 @@ _LIST_COLUMNS = """
     channel_id, channel_name, subscriber_count, avg_views, total_views,
     email, linkedin, instagram, twitter, country, region_hint,
     lead_score, priority, has_monetization, description, pitch_draft,
-    email_status, stage, notes, sent_at, last_error, created_at
+    email_status, stage, notes, sent_at, last_error, created_at, source, profile_url
 """
 _ORDER = "ORDER BY CASE WHEN priority = 'A' THEN 0 ELSE 1 END, lead_score DESC, subscriber_count DESC"
 
@@ -351,7 +397,7 @@ def get_stats() -> Dict[str, int]:
             FROM leads
             """
         ).fetchone()
-    return {k: int(row[k] or 0) for k in row.keys()}
+    return {k: int(row[k] or 0) for k in row.keys()}  # noqa: SIM118 - sqlite3.Row iterates values, not keys
 
 
 def count_sent_today() -> int:
@@ -377,6 +423,7 @@ def query_leads(
     stages: Optional[Sequence[str]] = None,
     email_only: bool = False,
     unsent_only: bool = False,
+    sources: Optional[Sequence[str]] = None,
     limit: Optional[int] = 50,
     offset: int = 0,
 ) -> Tuple[List[Dict[str, Any]], int]:
@@ -397,6 +444,9 @@ def query_leads(
     if stages:
         where.append(f"stage IN ({','.join('?' * len(stages))})")
         params.extend(stages)
+    if sources:
+        where.append(f"source IN ({','.join('?' * len(sources))})")
+        params.extend(sources)
     if email_only:
         where.append("TRIM(email) != ''")
     if unsent_only:

@@ -105,7 +105,22 @@ class DatabaseTests(DbTestCase):
         lead = db.get_lead("OLD")
         self.assertEqual(lead["stage"], "new")
         self.assertIn("notes", lead)
+        self.assertEqual(lead["source"], "youtube")  # rows from before podcasts default to YouTube
         self.assertIn("regions", {k for k in (db.get_search_state() or {"regions": 1})})
+
+    def test_podcast_score(self):
+        # 200+ episodes (65) + US (25) + intent (50) + email (10) = maximum 150
+        self.assertEqual(db.calculate_podcast_score(250, "US", 1, has_email=True), 150)
+        # few episodes, unknown country found in a GB search, no intent, no email
+        self.assertEqual(db.calculate_podcast_score(5, "", 0, region_hint="GB"), 8 + 12)
+        self.assertEqual(db.calculate_podcast_score(60, "IN"), 35 + 5)
+
+    def test_source_filter(self):
+        db.insert_lead(make_lead("UC1"))
+        db.insert_lead(make_lead("itunes:9", source="podcast", profile_url="https://podcasts.apple.com/x"))
+        rows, total = db.query_leads(sources=["podcast"])
+        self.assertEqual((total, rows[0]["channel_id"], rows[0]["profile_url"]), (1, "itunes:9", "https://podcasts.apple.com/x"))
+        self.assertEqual(db.query_leads()[1], 2)
 
     def test_stats(self):
         db.insert_lead(make_lead("UC1", priority="A"))

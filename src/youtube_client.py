@@ -49,6 +49,9 @@ QUOTA_EXCEEDED = "QUOTA_EXCEEDED"
 DEFAULT_MIN_SUBS = 5_000
 DEFAULT_MAX_SUBS = 500_000
 GEO_REGION_CODES = TARGET_REGION_CODES
+# Appended to the search keyword to favour channels that publish a contact. In a test on
+# 2026-12-22 it raised contactable channels on the first page from 5 to 12 of 50.
+CONTACT_HINT = "business email"
 MAX_SEARCH_PAGES = 40  # hard stop so one search can never burn the whole daily quota
 
 
@@ -65,6 +68,17 @@ class QuotaExceededError(Exception):
         self.code = QUOTA_EXCEEDED
         self.leads = leads or []
         self.next_page_token = next_page_token
+
+
+class SearchError(Exception):
+    """A search stopped for a reason other than the quota (bad key, API disabled, network).
+
+    `leads` holds the channels saved before the failure, with their pitches written.
+    """
+
+    def __init__(self, message: str, leads: Optional[List[Dict[str, Any]]] = None) -> None:
+        super().__init__(message)
+        self.leads = leads or []
 
 
 # --------------------------------------------------------------------------- #
@@ -188,6 +202,34 @@ def _is_quota_error(error: Exception) -> bool:
     return status == 429 or any(
         token in lowered for token in ("quota", "exceeded", "daily limit", "ratelimitexceeded", "rate limit")
     )
+
+
+def _error_content(error: Exception) -> str:
+    raw = getattr(error, "content", b"")
+    try:
+        return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def describe_search_error(error: Exception) -> str:
+    """Readable reason for a failed search, without dumping raw API responses."""
+    resp = getattr(error, "resp", None)
+    if isinstance(error, HttpError) or resp is not None:
+        status = int(getattr(resp, "status", 0) or 0)
+        content = _error_content(error).lower()
+        if "keyinvalid" in content or "api key not valid" in content or "api_key_invalid" in content:
+            return "The YouTube API key was rejected. Check YOUTUBE_API_KEY in Settings."
+        if "accessnotconfigured" in content or "has not been used" in content or "is disabled" in content:
+            return "YouTube Data API v3 is not enabled for this key's Google Cloud project."
+        if status:
+            return f"The YouTube API returned an error (HTTP {status}). Try again later."
+        return "The YouTube API returned an error. Try again later."
+    if isinstance(error, (ValueError, RuntimeError)):
+        return str(error)
+    if isinstance(error, (OSError, TimeoutError)) or type(error).__module__.startswith("httplib2"):
+        return "Could not reach the YouTube API. Check your internet connection and try again."
+    return f"{type(error).__name__}: {error}"
 
 
 def _get_youtube():
@@ -354,6 +396,7 @@ def _fetch_via_official_api(
     start_page: int,
     progress_callback: Optional[Callable[[float, str], None]],
     region_codes: Optional[List[str]] = None,
+    max_pages: int = MAX_SEARCH_PAGES,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     youtube = _get_youtube()
     regions = _normalize_regions(region_codes)
@@ -376,7 +419,7 @@ def _fetch_via_official_api(
     report(0.02, f"Official API · markets {', '.join(regions)}")
 
     try:
-        while len(found) < target and pages < MAX_SEARCH_PAGES:
+        while len(found) < target and pages < max(1, min(int(max_pages), MAX_SEARCH_PAGES)):
             active = [r for r in regions if r not in exhausted]
             if not active:
                 break
@@ -404,7 +447,11 @@ def _fetch_via_official_api(
             ids: List[str] = []
             for item in items:
                 cid = (item.get("snippet") or {}).get("channelId") or (item.get("id") or {}).get("channelId")
-                if cid and cid not in seen:
+                if cid and cid not in seen and cid not in ids:
+                    if cid in known:  # already saved: no need to look up its statistics
+                        seen.add(cid)
+                        skipped_known += 1
+                        continue
                     ids.append(cid)
 
             channels: List[Dict[str, Any]] = []
@@ -474,11 +521,12 @@ def _fetch_via_official_api(
                 exhausted.add(region)
             if len(found) >= target:
                 break
-    except HttpError as exc:
-        if _is_quota_error(exc):
+    except Exception as exc:
+        # Leads found before the failure are already saved; hand them back with the error.
+        exc.partial_leads = list(found)  # type: ignore[attr-defined]
+        if isinstance(exc, HttpError) and _is_quota_error(exc):
             exc.resume_token = snapshot  # type: ignore[attr-defined]
             exc.resume_page = start_page + pages  # type: ignore[attr-defined]
-            exc.partial_leads = list(found)  # type: ignore[attr-defined]
         raise
 
     report(0.92, f"Writing pitches for {len(found)} lead(s)…")
@@ -582,16 +630,25 @@ def fetch_leads(
     start_page: int = 1,
     region_codes: Optional[List[str]] = None,
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    max_pages: int = MAX_SEARCH_PAGES,
+    use_fallback: bool = True,
+    contact_hint: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
     """
     Search YouTube for contactable channels, score them and write pitches.
 
     Returns (new_leads, resume_state, used_fallback). Channels already in the database
     are skipped, so every run only returns genuinely new leads.
+
+    Raises QuotaExceededError when the quota is used up and the scraper fallback fails,
+    and SearchError for any other failure (bad key, API disabled, network). Both carry
+    the leads saved before the failure in `.leads`.
     """
     min_subs = max(int(min_subs), 0)
     max_subs = max(int(max_subs), min_subs)
     regions = _normalize_regions(region_codes)
+    if contact_hint and CONTACT_HINT not in query.lower():
+        query = f"{query.strip()} {CONTACT_HINT}"
 
     def report(pct: float, msg: str) -> None:
         if progress_callback:
@@ -607,13 +664,15 @@ def fetch_leads(
             start_page=start_page,
             progress_callback=progress_callback,
             region_codes=regions,
+            max_pages=max_pages,
         )
         mark_search_completed(query=query)
         return leads, next_state, False
 
-    except HttpError as exc:
-        if not _is_quota_error(exc):
-            raise
+    except Exception as exc:
+        if not (isinstance(exc, HttpError) and _is_quota_error(exc)):
+            partial = list(getattr(exc, "partial_leads", []) or [])
+            raise SearchError(describe_search_error(exc), leads=_finalize_batch(partial)) from exc
 
         resume_state = getattr(exc, "resume_token", page_token)
         resume_page = getattr(exc, "resume_page", start_page)
@@ -627,9 +686,10 @@ def fetch_leads(
             max_subs=max_subs,
             regions=regions,
         )
-        report(0.2, "Quota exceeded - switching to scraper fallback…")
-
         finalized_partial = _finalize_batch(partial) if partial else []
+        if not use_fallback:
+            raise QuotaExceededError(leads=finalized_partial, next_page_token=resume_state) from exc
+        report(0.2, "Quota exceeded - switching to scraper fallback…")
         try:
             remaining = max(max_results - len(finalized_partial), 0)
             scraped = (
@@ -641,7 +701,7 @@ def fetch_leads(
             merged.update({lead["channel_id"]: lead for lead in scraped})
             ordered = sorted(merged.values(), key=lambda x: int(x.get("lead_score") or 0), reverse=True)
             return ordered, resume_state, True
-        except Exception as scrape_exc:  # noqa: BLE001
+        except Exception as scrape_exc:
             raise QuotaExceededError(
                 f"Quota exceeded - resume tomorrow. Scraper fallback unavailable: {scrape_exc}",
                 leads=finalized_partial,

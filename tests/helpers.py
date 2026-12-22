@@ -17,6 +17,9 @@ class DbTestCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self._saved_env = dict(os.environ)
+        # Never read the developer's real .env: tests must not use real keys or call real APIs
+        self._saved_env_path = config.ENV_PATH
+        config.ENV_PATH = Path(self._tmp.name) / "missing.env"
         os.environ["DATABASE_PATH"] = str(Path(self._tmp.name) / "test.db")
         for key in ("GROQ_API_KEYS", "YOUTUBE_API_KEY", "SMTP_HOST", "SMTP_EMAIL", "SMTP_PASSWORD"):
             os.environ.pop(key, None)
@@ -25,6 +28,7 @@ class DbTestCase(unittest.TestCase):
         self.addCleanup(self._restore)
 
     def _restore(self) -> None:
+        config.ENV_PATH = self._saved_env_path
         os.environ.clear()
         os.environ.update(self._saved_env)
         config.reload_settings()

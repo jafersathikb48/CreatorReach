@@ -29,13 +29,22 @@ STOPWORDS = {
     "would", "your", "yours", "youtube", "business", "free", "best", "new", "get",
     "http", "www", "com", "org", "net", "mail", "gmail", "outlook", "hello", "thanks",
     "inquiries", "inquiry", "enquiries", "instagram", "twitter", "facebook",
+    "podcast", "podcasts", "episode", "episodes", "show", "shows", "listen", "host", "hosted",
+    # common short English words that the tokenizer would otherwise rank as topics
+    "and", "the", "for", "you", "are", "our", "all", "can", "how", "who", "why", "its", "was",
+    "has", "had", "not", "but", "out", "his", "her", "him", "she", "they", "them", "then", "than",
+    "one", "two", "now", "any", "each", "some", "most", "much", "many", "very", "will", "can't",
+    "don", "want", "need", "help", "join", "weekly", "week", "through", "over",
+    "people", "world", "life", "time", "real", "talk", "talks", "conversations", "stories",
+    "interviews", "guests", "which", "while", "those", "other", "what's", "it's", "let",
+    "lets", "use", "way", "ways", "tips", "top", "may", "own", "via", "per", "helping",
 }
 
 NICHE_SEEDS = {
     "fitness", "health", "workout", "nutrition", "tech", "saas", "software", "startup",
     "marketing", "agency", "finance", "fintech", "crypto", "web3", "reviews", "gaming",
     "education", "coaching", "realestate", "ecommerce", "brand", "growth", "b2b",
-    "podcast", "ai", "devtools", "productivity", "design", "travel", "beauty",
+    "ai", "devtools", "productivity", "design", "travel", "beauty",
 }
 
 
@@ -49,17 +58,26 @@ def _system_prompt() -> str:
     )
 
 
-def _build_user_prompt(channel_name: str, channel_description: str) -> str:
+# What each lead source is called in prompts and in the template email
+_KINDS = {"youtube": ("YouTube channel", "channel"), "podcast": ("podcast", "show")}
+
+
+def _kind(source: str) -> Tuple[str, str]:
+    return _KINDS.get((source or "youtube").lower(), _KINDS["youtube"])
+
+
+def _build_user_prompt(channel_name: str, channel_description: str, source: str = "youtube") -> str:
     s = get_settings()
+    long_name, short_name = _kind(source)
     context = (channel_description or "").strip()[:1200] or "No description available."
     return (
-        f"Write a personalized 3-sentence cold email from {s.brand_name} to the YouTube "
-        f'channel "{channel_name}".\n\n'
-        f"Channel description (only source of facts about them):\n{context}\n\n"
+        f"Write a personalized 3-sentence cold email from {s.brand_name} to the {long_name} "
+        f'"{channel_name}".\n\n'
+        f"Description of the {short_name} (only source of facts about them):\n{context}\n\n"
         "Requirements:\n"
         "- Exactly 3 sentences.\n"
         "- Sentence 1: a specific, true observation drawn only from the description above.\n"
-        f"- Sentence 2: one line on how {s.brand_name} could help a channel like theirs.\n"
+        f"- Sentence 2: one line on how {s.brand_name} could help a {short_name} like theirs.\n"
         "- Sentence 3: a soft call to action (short call or reply).\n"
         "- No placeholders like [Name], no subject line, no greeting, no signature."
     )
@@ -72,7 +90,7 @@ def _clean_pitch(text: str) -> str:
     return text
 
 
-def _call_groq(api_key: str, model: str, channel_name: str, channel_description: str) -> str:
+def _call_groq(api_key: str, model: str, channel_name: str, channel_description: str, source: str = "youtube") -> str:
     from groq import Groq  # lazy: keeps imports light and the module testable
 
     client = Groq(api_key=api_key)
@@ -82,7 +100,7 @@ def _call_groq(api_key: str, model: str, channel_name: str, channel_description:
         max_tokens=400,
         messages=[
             {"role": "system", "content": _system_prompt()},
-            {"role": "user", "content": _build_user_prompt(channel_name, channel_description)},
+            {"role": "user", "content": _build_user_prompt(channel_name, channel_description, source)},
         ],
     )
     content = response.choices[0].message.content if response.choices else None
@@ -92,15 +110,27 @@ def _call_groq(api_key: str, model: str, channel_name: str, channel_description:
     return cleaned
 
 
-def extract_niche_keywords(channel_description: str, limit: int = 3) -> List[str]:
-    """Pull up to `limit` niche keywords from a channel description."""
+def _is_auth_error(exc: Exception) -> bool:
+    """True for an invalid or revoked API key (groq.AuthenticationError or HTTP 401)."""
+    if type(exc).__name__ in ("AuthenticationError", "PermissionDeniedError"):
+        return True
+    return getattr(exc, "status_code", None) in (401, 403)
+
+
+def extract_niche_keywords(channel_description: str, limit: int = 3, channel_name: str = "") -> List[str]:
+    """Pull up to `limit` niche keywords from a channel description.
+
+    Words from the channel's own name (often a person's name) are skipped unless they
+    are a known niche word, so "Jane Doe Fitness" gives "fitness", not "jane".
+    """
+    name_words = set(re.findall(r"[a-z][a-z0-9+]{2,}", (channel_name or "").lower())) - NICHE_SEEDS
     text = (channel_description or "").lower()
     text = re.sub(r"https?://\S+|www\.\S+|[\w.+-]+@[\w.-]+", " ", text)
     tokens = re.findall(r"[a-z][a-z0-9+]{2,}", text)
 
     counts: Counter[str] = Counter()
     for tok in tokens:
-        if tok in STOPWORDS or tok.isdigit():
+        if tok in STOPWORDS or tok in name_words or tok.isdigit():
             continue
         counts[tok] += 3 if tok in NICHE_SEEDS else 1
 
@@ -120,11 +150,12 @@ def extract_niche_keywords(channel_description: str, limit: int = 3) -> List[str
     return keywords[:limit]
 
 
-def template_pitch(channel_name: str, channel_description: str) -> str:
+def template_pitch(channel_name: str, channel_description: str, source: str = "youtube") -> str:
     """Fallback 3-sentence email. Makes no claims about the recipient we cannot back up."""
     s = get_settings()
-    kws = extract_niche_keywords(channel_description, limit=2)
-    name = (channel_name or "your channel").strip()
+    short_name = _kind(source)[1]
+    kws = extract_niche_keywords(channel_description, limit=2, channel_name=channel_name)
+    name = (channel_name or f"your {short_name}").strip()
     if len(kws) >= 2:
         topic = f"{kws[0]} and {kws[1]}"
     elif kws:
@@ -132,13 +163,13 @@ def template_pitch(channel_name: str, channel_description: str) -> str:
     else:
         topic = ""
     opener = (
-        f"I came across {name} while researching channels in the {topic} space."
+        f"I came across {name} while researching {short_name}s in the {topic} space."
         if topic
         else f"I came across {name} while researching creators in your niche."
     )
     return (
         f"{opener} "
-        f"{s.brand_name} is {s.brand_description}, and I think it could be a good fit for a channel like yours. "
+        f"{s.brand_name} is {s.brand_description}, and I think it could be a good fit for a {short_name} like yours. "
         "If it's useful, I'd be glad to share a short walkthrough - would you be open to a quick reply or call?"
     )
 
@@ -147,6 +178,7 @@ def generate_pitch(
     channel_name: str,
     channel_description: str,
     errors: Optional[List[str]] = None,
+    source: str = "youtube",
 ) -> Tuple[str, bool]:
     """
     Return (pitch, is_fallback). is_fallback=True means Groq was unavailable and the
@@ -159,12 +191,14 @@ def generate_pitch(
     for key_index, api_key in enumerate(keys):
         for model in FALLBACK_MODELS:
             try:
-                return _call_groq(api_key, model, channel_name, channel_description), False
+                return _call_groq(api_key, model, channel_name, channel_description, source), False
             except Exception as exc:  # noqa: BLE001 - intentional broad failover
                 msg = f"key[{key_index}]/{model}: {exc}"
                 sink.append(msg)
                 logger.warning("Groq failed: %s", msg)
-    return template_pitch(channel_name, channel_description), True
+                if _is_auth_error(exc):
+                    break  # a rejected key fails for every model: go straight to the next key
+    return template_pitch(channel_name, channel_description, source), True
 
 
 def generate_pitches_bulk(
@@ -180,7 +214,7 @@ def generate_pitches_bulk(
     def work(lead: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
         errors: List[str] = []
         pitch, fallback = generate_pitch(
-            lead.get("channel_name", ""), lead.get("description", ""), errors
+            lead.get("channel_name", ""), lead.get("description", ""), errors, lead.get("source") or "youtube"
         )
         return lead["channel_id"], {
             "pitch": pitch,

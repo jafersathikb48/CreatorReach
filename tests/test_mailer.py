@@ -70,6 +70,13 @@ class MailerTests(unittest.TestCase):
             plain_cls.return_value.starttls.assert_called_once()
             ssl_cls.assert_not_called()
 
+    def test_failed_login_closes_the_connection(self):
+        with mock.patch("smtplib.SMTP") as plain_cls:
+            plain_cls.return_value.login.side_effect = smtplib.SMTPAuthenticationError(535, b"bad")
+            with self.assertRaises(smtplib.SMTPAuthenticationError):
+                mailer._connect(cfg(port=587))
+            plain_cls.return_value.close.assert_called_once()
+
     def test_send_one_wraps_errors_with_reason(self):
         with mock.patch.object(mailer, "_connect", side_effect=smtplib.SMTPAuthenticationError(535, b"bad")):
             with self.assertRaises(MailError) as ctx:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import smtplib
 import socket
@@ -120,15 +121,20 @@ def friendly_error(exc: Exception) -> str:
 
 def _connect(cfg: SmtpConfig) -> smtplib.SMTP:
     context = ssl.create_default_context()
+    server: smtplib.SMTP
     if int(cfg.port) == 465:
-        server: smtplib.SMTP = smtplib.SMTP_SSL(cfg.host, int(cfg.port), timeout=30, context=context)
-        server.ehlo()
+        server = smtplib.SMTP_SSL(cfg.host, int(cfg.port), timeout=30, context=context)
     else:
         server = smtplib.SMTP(cfg.host, int(cfg.port), timeout=30)
+    try:
         server.ehlo()
-        server.starttls(context=context)
-        server.ehlo()
-    server.login(cfg.username, cfg.password)
+        if int(cfg.port) != 465:
+            server.starttls(context=context)
+            server.ehlo()
+        server.login(cfg.username, cfg.password)
+    except BaseException:
+        server.close()  # a failed handshake or login must not leave the socket open
+        raise
     return server
 
 
@@ -139,7 +145,7 @@ def test_connection(cfg: SmtpConfig) -> None:
     try:
         server = _connect(cfg)
         server.quit()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise MailError(friendly_error(exc)) from exc
 
 
@@ -152,13 +158,11 @@ def send_one(cfg: SmtpConfig, to_addr: str, subject: str, body: str) -> None:
         try:
             server.send_message(msg)
         finally:
-            try:
+            with contextlib.suppress(Exception):  # the message is already sent
                 server.quit()
-            except Exception:  # noqa: BLE001
-                pass
     except MailError:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise MailError(friendly_error(exc)) from exc
 
 

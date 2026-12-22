@@ -33,7 +33,7 @@ from src.database import (  # noqa: E402
     update_lead_crm,
     upsert_pitch,
 )
-from src.export import safe_export_frame  # noqa: E402
+from src.export import leads_dataframe, safe_export_frame  # noqa: E402
 from src.llm_pipeline import generate_pitches_bulk  # noqa: E402
 from src.mailer import (  # noqa: E402
     MailError,
@@ -44,11 +44,15 @@ from src.mailer import (  # noqa: E402
     send_one,
     test_connection,
 )
+from src.niches import B2B_NICHES, GEO_COUNTRY_OPTIONS  # noqa: E402
+from src.podcast_client import fetch_podcast_leads  # noqa: E402
 from src.ui import APP_NAME, APP_TAGLINE, banner, inject_css, metric_row, stretch  # noqa: E402
 from src.youtube_client import (  # noqa: E402
+    CONTACT_HINT,
     DEFAULT_MAX_SUBS,
     DEFAULT_MIN_SUBS,
     QuotaExceededError,
+    SearchError,
     fetch_leads,
     map_geo_to_region_codes,
 )
@@ -60,25 +64,8 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-GEO_COUNTRY_OPTIONS = [
-    "United States", "United Kingdom", "Canada", "Australia", "Ireland", "New Zealand",
-    "India", "Germany", "Singapore", "France", "Netherlands", "Sweden",
-    "United Arab Emirates", "South Africa", "Philippines", "Brazil",
-]
-
-B2B_NICHES = [
-    "SaaS Reviews", "B2B Marketing", "Tech Reviews", "Fitness Coaches", "Finance & Investing",
-    "E-commerce", "Real Estate", "Software Tutorials", "Productivity", "AI Tools",
-    "Business Podcasts", "Agency Growth", "Startup Founders", "Digital Marketing",
-    "Content Marketing", "SEO & Growth", "Sales Training", "HR & Recruiting", "Cybersecurity",
-    "Cloud Computing", "DevTools", "No-Code Tools", "MarTech", "FinTech", "HealthTech",
-    "EdTech", "Creator Economy", "YouTube Growth", "Email Marketing", "LinkedIn Growth",
-    "Product Management", "UX Design", "Web Design Agencies", "Shopify Stores",
-    "Dropshipping", "Amazon Sellers", "Coaching Business", "Online Courses",
-    "Consulting Firms", "Legal Tech",
-]
-
 STAGE_LABELS = {s: s.replace("_", " ").title() for s in PIPELINE_STAGES}
+SOURCE_LABELS = {"youtube": "YouTube", "podcast": "Podcast"}
 
 
 # --------------------------------------------------------------------------- #
@@ -110,9 +97,13 @@ def flash(message: str) -> None:
 def pager(total: int, size: int, key: str) -> int:
     """Return the zero-based page index chosen by the user."""
     pages = max(1, math.ceil(total / max(size, 1)))
-    if st.session_state.get(key, 1) > pages:
-        st.session_state[key] = pages
-    page = st.number_input(f"Page (of {pages})", min_value=1, max_value=pages, value=1, step=1, key=key)
+    if key in st.session_state:
+        # Clamp after filters shrink the result set. A default value must not be passed
+        # once the state exists, or Streamlit warns about two sources for one widget.
+        st.session_state[key] = min(max(int(st.session_state[key]), 1), pages)
+        page = st.number_input(f"Page (of {pages})", min_value=1, max_value=pages, step=1, key=key)
+    else:
+        page = st.number_input(f"Page (of {pages})", min_value=1, max_value=pages, value=1, step=1, key=key)
     return int(page) - 1
 
 
@@ -120,28 +111,13 @@ def smtp_config() -> SmtpConfig:
     return SmtpConfig.from_settings(get_settings())
 
 
-def leads_dataframe(leads: List[Dict[str, Any]], include_pitch: bool = False) -> pd.DataFrame:
-    cols = [
-        "channel_name", "priority", "lead_score", "Monetized?", "country", "subscriber_count",
-        "avg_views", "contact", "email", "linkedin", "instagram", "twitter", "stage",
-        "email_status", "channel_id",
-    ]
-    if include_pitch:
-        cols.insert(-1, "pitch_draft")
-    if not leads:
-        return pd.DataFrame(columns=cols)
-    rows = []
-    for lead in leads:
-        row = dict(lead)
-        row["contact"] = primary_contact(lead)
-        row["Monetized?"] = "Yes" if int(lead.get("has_monetization") or 0) else "No"
-        rows.append(row)
-    df = pd.DataFrame(rows)
-    return df[[c for c in cols if c in df.columns]]
-
-
 def render_api_status_pill() -> None:
-    if st.session_state.get("scrape_is_fallback"):
+    if not get_settings().youtube_api_key:
+        st.markdown(
+            '<div class="ige-api-pill warn">🟡 <b>YouTube API key missing - add it in Settings</b></div>',
+            unsafe_allow_html=True,
+        )
+    elif st.session_state.get("scrape_is_fallback"):
         st.markdown(
             '<div class="ige-api-pill warn">🟡 <b>Scraper fallback used (YouTube API quota exceeded)</b></div>',
             unsafe_allow_html=True,
@@ -271,6 +247,9 @@ def run_scrape(
     region_codes: List[str],
     page_token: Optional[str] = None,
     start_page: int = 1,
+    source: str = "youtube",
+    contact_hint: bool = False,
+    min_episodes: int = 0,
 ) -> None:
     progress = st.progress(0.0, text="Initializing…")
 
@@ -278,20 +257,32 @@ def run_scrape(
         progress.progress(min(max(pct, 0.0), 1.0), text=msg)
 
     try:
-        leads, _token, is_fallback = fetch_leads(
-            query=query.strip(),
-            min_subs=int(min_subs),
-            max_subs=int(max_subs),
-            max_results=int(max_results),
-            page_token=page_token or None,
-            start_page=start_page,
-            region_codes=region_codes,
-            progress_callback=on_progress,
-        )
-        st.session_state["scrape_is_fallback"] = is_fallback
+        if source == "podcast":
+            leads = fetch_podcast_leads(
+                query.strip(),
+                region_codes=region_codes,
+                max_results=int(max_results),
+                min_episodes=int(min_episodes),
+                progress_callback=on_progress,
+            )
+            is_fallback = False
+            mode = "Apple Podcasts"
+        else:
+            leads, _token, is_fallback = fetch_leads(
+                query=query.strip(),
+                min_subs=int(min_subs),
+                max_subs=int(max_subs),
+                max_results=int(max_results),
+                page_token=page_token or None,
+                start_page=start_page,
+                region_codes=region_codes,
+                progress_callback=on_progress,
+                contact_hint=contact_hint,
+            )
+            st.session_state["scrape_is_fallback"] = is_fallback
+            mode = "scraper fallback" if is_fallback else "official API"
         st.session_state["last_scrape"] = leads
         progress.progress(1.0, text=f"Complete - {len(leads)} new lead(s)")
-        mode = "scraper fallback" if is_fallback else "official API"
         if leads:
             a_count = sum(1 for lead in leads if lead.get("priority") == "A")
             template_n = sum(1 for lead in leads if lead.get("_pitch_fallback"))
@@ -304,7 +295,7 @@ def run_scrape(
             st.session_state["scrape_notice"] = (
                 "info",
                 f"No new contactable leads found via {mode}. Try a different keyword, wider "
-                "subscriber range or more markets (channels already saved are skipped).",
+                "filters or more markets (leads already saved are skipped).",
             )
         maybe_auto_send(leads)
     except QuotaExceededError as exc:
@@ -315,6 +306,11 @@ def run_scrape(
             "warn",
             f"YouTube API quota is used up. Progress is saved - use <b>Resume search</b> tomorrow. ({html.escape(str(exc))})",
         )
+    except SearchError as exc:
+        progress.empty()
+        st.session_state["last_scrape"] = exc.leads
+        saved = f" {len(exc.leads)} lead(s) found before the error were saved." if exc.leads else ""
+        st.session_state["scrape_notice"] = ("error", f"Search stopped: {exc}{saved}")
     except Exception as exc:  # noqa: BLE001
         progress.empty()
         st.session_state["scrape_notice"] = ("error", f"Scrape failed: {exc}")
@@ -323,12 +319,21 @@ def run_scrape(
 def tab_scraper() -> None:
     st.subheader("Lead Scraper")
     st.caption(
-        "Searches selected markets in rotation · keeps only channels with a contact · "
-        "skips channels you already saved · Priority A = score ≥ 125"
+        "Searches YouTube or Apple Podcasts in the selected markets · keeps only leads with a contact · "
+        "skips leads you already saved · Priority A = score ≥ 125"
     )
-    render_api_status_pill()
 
     with st.container(border=True):
+        source_label = st.radio(
+            "Source",
+            ["YouTube", "Apple Podcasts"],
+            horizontal=True,
+            key="scrape_source",
+            help="Apple Podcasts needs no API key: shows come from Apple's public search and their own RSS feeds.",
+        )
+        source = "podcast" if source_label == "Apple Podcasts" else "youtube"
+        if source == "youtube":
+            render_api_status_pill()
         niche = st.selectbox(
             "Search niche",
             options=B2B_NICHES,
@@ -349,11 +354,26 @@ def tab_scraper() -> None:
             key="scrape_geo",
         )
         c2, c3, c4 = st.columns(3)
-        min_subs = c2.number_input("Min subscribers", min_value=0, value=DEFAULT_MIN_SUBS, step=500, key="scrape_min_subs")
-        max_subs = c3.number_input("Max subscribers", min_value=0, value=DEFAULT_MAX_SUBS, step=1000, key="scrape_max_subs")
-        max_results = c4.number_input("Max new leads", min_value=5, max_value=100, value=15, step=5, key="scrape_max_results")
+        min_subs, max_subs, min_episodes, contact_hint = DEFAULT_MIN_SUBS, DEFAULT_MAX_SUBS, 0, False
+        if source == "youtube":
+            min_subs = c2.number_input(
+                "Min subscribers", min_value=0, value=DEFAULT_MIN_SUBS, step=500, key="scrape_min_subs"
+            )
+            max_subs = c3.number_input(
+                "Max subscribers", min_value=0, value=DEFAULT_MAX_SUBS, step=1000, key="scrape_max_subs"
+            )
+        else:
+            min_episodes = c2.number_input("Min episodes", min_value=0, value=10, step=5, key="scrape_min_episodes")
+        max_results = c4.number_input("Max new leads", min_value=5, max_value=200, value=15, step=5, key="scrape_max_results")
+        if source == "youtube":
+            contact_hint = st.checkbox(
+                f'Favour channels that list a contact (adds "{CONTACT_HINT}" to the search)',
+                value=True,
+                key="scrape_contact_hint",
+                help="Fewer search pages are spent on channels without a contact, which saves API quota.",
+            )
 
-        paused = get_paused_search()
+        paused = get_paused_search() if source == "youtube" else None
         if paused:
             paused_query = paused.get("query") or "unknown"
             page = int(paused.get("page_number") or 1)
@@ -387,6 +407,9 @@ def tab_scraper() -> None:
                     max_subs=int(max_subs),
                     max_results=int(max_results),
                     region_codes=region_codes,
+                    source=source,
+                    contact_hint=contact_hint,
+                    min_episodes=int(min_episodes),
                 )
 
     notice = st.session_state.get("scrape_notice")
@@ -412,18 +435,20 @@ def tab_leads() -> None:
     search = f1.text_input("Search name, email, country or notes", key="leads_search")
     priorities = f2.multiselect("Priority", ["A", "B"], key="leads_priority")
     stages = f3.multiselect("Stage", list(PIPELINE_STAGES), format_func=lambda s: STAGE_LABELS[s], key="leads_stage")
-    page_size = f4.selectbox("Rows per page", [25, 50, 100], index=1, key="leads_size")
-    email_only = st.checkbox("Only leads with an email", key="leads_email_only")
+    page_size = int(f4.selectbox("Rows per page", [25, 50, 100], index=1, key="leads_size") or 50)
+    g1, g2 = st.columns([1, 3])
+    email_only = g1.checkbox("Only leads with an email", key="leads_email_only")
+    sources = g2.multiselect(
+        "Source", list(SOURCE_LABELS), format_func=lambda s: SOURCE_LABELS[s], key="leads_source"
+    )
+    filters: Dict[str, Any] = dict(
+        search=search, priorities=priorities or None, stages=stages or None,
+        email_only=email_only, sources=sources or None,
+    )
 
-    _, total = query_leads(
-        search=search, priorities=priorities or None, stages=stages or None,
-        email_only=email_only, limit=1,
-    )
+    _, total = query_leads(limit=1, **filters)
     page = pager(total, page_size, "leads_page")
-    rows, _ = query_leads(
-        search=search, priorities=priorities or None, stages=stages or None,
-        email_only=email_only, limit=page_size, offset=page * page_size,
-    )
+    rows, _ = query_leads(limit=page_size, offset=page * page_size, **filters)
 
     with st.container(border=True):
         st.caption(f"{total} lead(s) match · edit Stage and Notes directly in the table.")
@@ -435,11 +460,12 @@ def tab_leads() -> None:
             [
                 {
                     "channel_name": r["channel_name"],
+                    "source": SOURCE_LABELS.get(r["source"] or "youtube", r["source"]),
                     "priority": r["priority"],
                     "lead_score": r["lead_score"],
                     "monetized": "Yes" if r["has_monetization"] else "No",
                     "country": r["country"] or r["region_hint"],
-                    "subscribers": r["subscriber_count"],
+                    "subscribers": r["subscriber_count"] if (r["source"] or "youtube") == "youtube" else None,
                     "contact": primary_contact(r),
                     "stage": r["stage"] or "new",
                     "notes": r["notes"] or "",
@@ -450,7 +476,7 @@ def tab_leads() -> None:
                 for r in rows
             ]
         )
-        sig = abs(hash((search, tuple(priorities), tuple(stages), email_only, page, page_size)))
+        sig = abs(hash((search, tuple(priorities), tuple(stages), tuple(sources), email_only, page, page_size)))
         edited = stretch(
             st.data_editor,
             view,
@@ -466,17 +492,14 @@ def tab_leads() -> None:
             disabled=[c for c in view.columns if c not in ("stage", "notes")],
         )
         changed = 0
-        for old, new in zip(view.to_dict("records"), edited.to_dict("records")):
+        for old, new in zip(view.to_dict("records"), edited.to_dict("records"), strict=True):
             if old["stage"] != new["stage"] or (old["notes"] or "") != (new["notes"] or ""):
                 update_lead_crm(new["channel_id"], new["stage"], new["notes"] or "")
                 changed += 1
         if changed:
             st.toast(f"Saved {changed} change(s)")
 
-    all_rows, _ = query_leads(
-        search=search, priorities=priorities or None, stages=stages or None,
-        email_only=email_only, limit=None,
-    )
+    all_rows, _ = query_leads(limit=None, **filters)
     export_df = safe_export_frame(leads_dataframe(all_rows, include_pitch=True))
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
@@ -526,10 +549,10 @@ def tab_outreach() -> None:
     search = f1.text_input("Search", key="out_search")
     only_a = f2.checkbox("Priority A only", key="out_a")
     unsent = f3.checkbox("Unsent only", value=True, key="out_unsent")
-    page_size = f4.selectbox("Rows", [25, 50, 100], index=1, key="out_size")
+    page_size = int(f4.selectbox("Rows", [25, 50, 100], index=1, key="out_size") or 50)
 
     allowed_stages = [s for s in PIPELINE_STAGES if s != "do_not_contact"]
-    query_args = dict(
+    query_args: Dict[str, Any] = dict(
         search=search,
         priorities=["A"] if only_a else None,
         stages=allowed_stages,

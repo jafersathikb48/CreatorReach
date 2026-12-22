@@ -60,6 +60,7 @@ class FakeYouTube:
         self.pages = pages  # {(region, token or None): (channel_ids, next_token)}
         self.calls = []
         self.channels_by_id = {}
+        self.looked_up = []
 
     def search(self):
         outer = self
@@ -84,12 +85,26 @@ class FakeYouTube:
         class C:
             def list(self, **kw):
                 wanted = kw["id"].split(",")
+                outer.looked_up.extend(wanted)
 
                 class R:
                     def execute(_):
                         return {"items": [outer.channels_by_id[i] for i in wanted]}
                 return R()
         return C()
+
+
+def _scripted_youtube():
+    """Two markets, two pages each, seven contactable channels a-g."""
+    fake = FakeYouTube({
+        ("US", None): (["a", "b"], "US2"),
+        ("GB", None): (["c", "d"], "GB2"),
+        ("US", "US2"): (["e", "f"], None),
+        ("GB", "GB2"): (["g"], None),
+    })
+    for cid in "abcdefg":
+        fake.channels_by_id[cid] = _channel(cid)
+    return fake
 
 
 class OfficialApiTests(DbTestCase):
@@ -101,15 +116,7 @@ class OfficialApiTests(DbTestCase):
             return yt._fetch_via_official_api(**defaults)
 
     def _fake(self):
-        fake = FakeYouTube({
-            ("US", None): (["a", "b"], "US2"),
-            ("GB", None): (["c", "d"], "GB2"),
-            ("US", "US2"): (["e", "f"], None),
-            ("GB", "GB2"): (["g"], None),
-        })
-        for cid in "abcdefg":
-            fake.channels_by_id[cid] = _channel(cid)
-        return fake
+        return _scripted_youtube()
 
     def test_markets_are_rotated_not_exhausted_one_by_one(self):
         fake = self._fake()
@@ -124,6 +131,19 @@ class OfficialApiTests(DbTestCase):
         leads, _ = self._run(self._fake(), max_results=3)
         self.assertNotIn("a", [lead["channel_id"] for lead in leads])
         self.assertTrue(all(lead["pitch_draft"] for lead in leads))  # template fallback, no Groq key
+
+    def test_saved_channels_are_not_looked_up_again(self):
+        db.insert_lead(make_lead("a"))
+        fake = self._fake()
+        self._run(fake, max_results=2)
+        self.assertNotIn("a", fake.looked_up)
+
+    def test_max_pages_caps_quota_use(self):
+        fake = self._fake()
+        leads, state = self._run(fake, max_results=50, max_pages=1)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(len(leads), 2)
+        self.assertIsNotNone(state)
 
     def test_leads_without_email_get_no_pitch(self):
         fake = self._fake()
@@ -200,6 +220,27 @@ class FetchLeadsFallbackTests(DbTestCase):
         self.assertEqual(paused["page_number"], 2)
         self.assertEqual(scr.call_args.args[4], ["US", "CA"])  # scraper respects chosen markets
 
+    def test_contact_hint_is_added_once(self):
+        with mock.patch.object(yt, "_fetch_via_official_api", return_value=([], None)) as api:
+            yt.fetch_leads("saas reviews", contact_hint=True)
+            yt.fetch_leads("saas business email", contact_hint=True)
+            yt.fetch_leads("saas reviews")
+        queries = [call.kwargs["query"] for call in api.call_args_list]
+        self.assertEqual(queries, ["saas reviews business email", "saas business email", "saas reviews"])
+
+    def test_quota_without_fallback_skips_the_scraper(self):
+        class Boom(yt.HttpError):
+            def __init__(self):
+                self.resp = mock.Mock(status=403)
+                self.content = b"quotaExceeded"
+
+        with mock.patch.object(yt, "_fetch_via_official_api", side_effect=Boom()), \
+                mock.patch.object(yt, "_fetch_via_ytscrape") as scraper:
+            with self.assertRaises(yt.QuotaExceededError):
+                yt.fetch_leads("saas", use_fallback=False)
+        scraper.assert_not_called()
+        self.assertIsNotNone(db.get_paused_search())
+
     def test_scraper_failure_raises_quota_error_with_partials(self):
         class Boom(yt.HttpError):
             def __init__(self):
@@ -212,15 +253,68 @@ class FetchLeadsFallbackTests(DbTestCase):
                 yt.fetch_leads("saas")
         self.assertIn("no ytscrape", str(ctx.exception))
 
-    def test_non_quota_errors_propagate(self):
+    def test_non_quota_errors_become_search_error(self):
         class Other(yt.HttpError):
             def __init__(self):
                 self.resp = mock.Mock(status=400)
                 self.content = b"bad request"
 
         with mock.patch.object(yt, "_fetch_via_official_api", side_effect=Other()):
-            with self.assertRaises(yt.HttpError):
+            with self.assertRaises(yt.SearchError) as ctx:
                 yt.fetch_leads("saas")
+        self.assertIn("HTTP 400", str(ctx.exception))
+        self.assertIsNone(db.get_paused_search())  # only the quota pauses a search
+
+    def test_missing_api_key_is_reported_plainly(self):
+        with self.assertRaises(yt.SearchError) as ctx:
+            yt.fetch_leads("saas")
+        self.assertIn("YOUTUBE_API_KEY is not configured", str(ctx.exception))
+        self.assertEqual(ctx.exception.leads, [])
+
+
+class SearchErrorTests(DbTestCase):
+    def _http_error(self, status, content):
+        class Err(yt.HttpError):
+            def __init__(self):
+                self.resp = mock.Mock(status=status)
+                self.content = content
+
+        return Err()
+
+    def test_invalid_key_and_disabled_api_messages(self):
+        bad_key = self._http_error(400, b'{"error": {"errors": [{"reason": "keyInvalid"}]}}')
+        self.assertIn("key was rejected", yt.describe_search_error(bad_key))
+        disabled = self._http_error(403, b'{"error": {"errors": [{"reason": "accessNotConfigured"}]}}')
+        self.assertIn("not enabled", yt.describe_search_error(disabled))
+        self.assertFalse(yt._is_quota_error(disabled))
+
+    def test_network_message(self):
+        self.assertIn("internet connection", yt.describe_search_error(ConnectionResetError("reset")))
+        self.assertIn("internet connection", yt.describe_search_error(TimeoutError()))
+
+    def test_network_failure_mid_search_keeps_partial_leads_with_pitches(self):
+        fake = _scripted_youtube()
+        original = fake.search
+
+        def search():
+            s = original()
+            real = s.list
+
+            def list_(**kw):
+                if kw["regionCode"] == "GB":
+                    raise ConnectionResetError("connection reset")
+                return real(**kw)
+            s.list = list_
+            return s
+        fake.search = search
+        with mock.patch.object(yt, "_get_youtube", return_value=fake):
+            with self.assertRaises(yt.SearchError) as ctx:
+                yt.fetch_leads("saas", min_subs=1_000, max_results=7, region_codes=["US", "GB"])
+        partial = ctx.exception.leads
+        self.assertEqual(sorted(lead["channel_id"] for lead in partial), ["a", "b"])
+        self.assertTrue(all(lead["pitch_draft"] for lead in partial))
+        self.assertTrue(db.get_lead("a")["pitch_draft"])  # pitch saved, not just returned
+        self.assertIsNone(db.get_paused_search())
 
 
 if __name__ == "__main__":

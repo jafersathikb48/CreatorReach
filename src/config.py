@@ -6,6 +6,7 @@ All paths are resolved relative to the project root, never the launch directory.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -163,10 +164,8 @@ def save_env_values(values: Dict[str, str], env_path: Optional[Path] = None) -> 
     for key, val in remaining.items():
         out.append(f"{key}={_quote_env(str(val))}")
     path.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(path, 0o600)  # keep secrets private on POSIX systems
-    except OSError:
-        pass
     for key in values:  # saved values must win over a stale process environment
         os.environ.pop(key, None)
     reload_settings()
