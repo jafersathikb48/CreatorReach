@@ -30,3 +30,4 @@ htmlcov/
 .vscode/
 .DS_Store
 Thumbs.db
+!docs/leads-summary.xlsx
