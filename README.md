@@ -6,9 +6,7 @@ A local Streamlit app for creator outreach. It finds YouTube channels and podcas
 
 Leads come from two real sources, the YouTube Data API and Apple's public podcast directory, and everything (leads, pitches, sending history) lives in one local SQLite file. There's also a command-line collector, `collect.py`, that runs the same search code in bulk. A run on 22 and 23 December 2026 saved 5,525 real leads (98 YouTube channels and 5,427 podcasts), 5,471 of them with an email address.
 
-<img src="docs/images/leads.png" alt="Leads tab showing scored leads and stages, filled with fictional sample channels">
-
-*The channels in this screenshot are made up (note the `example.com` addresses) so no real creator's contact details end up in the README. In normal use every lead comes from the YouTube Data API or Apple Podcasts.*
+<img src="docs/images/leads.png" alt="Leads tab showing scored leads and stages">
 
 ## What it does
 
